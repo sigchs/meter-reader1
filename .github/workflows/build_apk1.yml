@@ -12,54 +12,73 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Show repository contents
+        run: ls -la
+
+      - name: Unzip project archive
+        run: |
+          set -e
+          mkdir -p extracted
+          unzip -o -q meter_app_v1.8_fixed.zip -d extracted
+          shopt -s dotglob
+          if [ -f extracted/pubspec.yaml ]; then
+            mv extracted/* .
+          else
+            dir=$(find extracted -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            if [ -f "$dir/pubspec.yaml" ]; then
+              mv "$dir"/* .
+            else
+              echo "pubspec.yaml not found in archive"
+              exit 1
+            fi
+          fi
+          rm -rf extracted
+          ls -la
+
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Flutter
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
 
-      - name: Unzip project archive
-        run: |
-          set -e
-          zip_file=$(ls *.zip 2>/dev/null | head -1)
-          echo "Unpacking $zip_file"
-          unzip -q -o "$zip_file"
-          if [ ! -f pubspec.yaml ]; then
-            dir=$(find . -maxdepth 1 -type d ! -path . ! -path ./.git | head -1)
-            echo "Moving contents of $dir up"
-            mv "$dir"/* .
-            mv "$dir"/.github . 2>/dev/null || true
-            rmdir "$dir" || true
-          fi
-          ls -la
-
       - name: Flutter create and pub get
         run: |
+          flutter --version
           flutter create --org ru.snt --project-name meter_reader .
           flutter pub get
 
-      - name: Fix camera_android_camerax (add missing library)
+      - name: Fix camera_android_camerax
         run: |
-          python3 - <<'PY'
-          import os
-          path = 'android/app/build.gradle.kts'
-          if not os.path.exists(path):
-              path = 'android/app/build.gradle'
-          block = "\ndependencies {\n    implementation(\"androidx.concurrent:concurrent-futures:1.2.0\")\n}\n"
-          with open(path, 'a') as f:
-              f.write(block)
-          print('Patched:', path)
-          PY
+          FILE=android/app/build.gradle.kts
+          if ! grep -q "concurrent-futures" "$FILE"; then
+            printf '\ndependencies {\n    implementation("androidx.concurrent:concurrent-futures:1.2.0")\n}\n' >> "$FILE"
+          fi
+          echo "Patched camera dependency: $FILE"
+
+      - name: Add permissions to AndroidManifest
+        run: |
+          FILE=android/app/src/main/AndroidManifest.xml
+          if ! grep -q "android.permission.CAMERA" "$FILE"; then
+            sed -i 's|<application|    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <application|' "$FILE"
+          fi
+          echo "Patched manifest: $FILE"
+
+      - name: Disable code shrinking (R8)
+        run: |
+          FILE=android/app/build.gradle.kts
+          sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/g; s/minifyEnabled = true/minifyEnabled = false/g; s/minifyEnabled true/minifyEnabled false/g' "$FILE"
+          sed -i 's/isShrinkResources = true/isShrinkResources = false/g; s/shrinkResources true/shrinkResources false/g' "$FILE"
+          echo "Minify/shrink disabled for release build"
 
       - name: Build APK
-        run: flutter build apk --release
+        run: flutter build apk --release --no-shrink
 
-      - name: Upload artifact
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: meter-reader-apk
