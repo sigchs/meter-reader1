@@ -1,3 +1,4 @@
+
 name: build_apk
 on:
   push:
@@ -48,7 +49,7 @@ jobs:
       - name: Сборка APK
         run: |
           flutter pub get
-          flutter build apk --release
+          flutter build apk --release --no-shrink
 
       - name: Загрузить APK в артефакты
         uses: actions/upload-artifact@v4
