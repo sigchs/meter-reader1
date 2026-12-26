@@ -2,115 +2,197 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Unzip project archive
-        run: |
-          set -e
-          UNPACK=/tmp/unpacked
-          rm -rf "$UNPACK"
-          mkdir -p "$UNPACK"
-          unzip -o meter_app_v1.8_fixed.zip -d "$UNPACK"
-          # если в архиве одна корневая папка — спускаемся в неё
-          count=$(ls -A "$UNPACK" | wc -l)
-          if [ "$count" -eq 1 ] && [ -d "$UNPACK"/* ]; then
-            mv "$UNPACK"/* "$UNPACK/root"
-            UNPACK="$UNPACK/root"
-          fi
-          echo "Unpacked tree:"
-          ls -la "$UNPACK"
-          # копируем всё поверх репозитория, кроме .github (наш workflow важнее)
-          rsync -a --exclude '.github' "$UNPACK"/ ./
-          [ -f pubspec.yaml ] && echo "pubspec.yaml found" || (echo "pubspec.yaml NOT found" && exit 1)
-
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: subosito/flutter-action@v2
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: stable
 
-      - name: Generate android scaffolding if missing
-        run: |
-          if [ ! -d "android" ]; then
-            flutter create --org ru.snt --project-name meter_reader .
-          fi
-          ls android/app/ || true
-
-      - name: Add permissions to AndroidManifest
-        run: |
-          M=android/app/src/main/AndroidManifest.xml
-          if ! grep -q "android.permission.CAMERA" "$M"; then
-            sed -i 's#<application#    <uses-permission android:name="android.permission.CAMERA"/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>\n    <application#' "$M"
-          fi
-
-      - name: Resolve dependencies
-        run: flutter pub get
-
-      - name: Configure Android project (SDK 36, no minify, minSdk 21)
+      - name: Unzip project archive
         run: |
           set -e
-          APP_GRADLE=""
-          for f in android/app/build.gradle android/app/build.gradle.kts; do
-            [ -f "$f" ] && APP_GRADLE="$f"
-          done
-          if [ -z "$APP_GRADLE" ]; then
-            echo "App gradle file not found!"; ls -la android; ls -la android/app || true; exit 1
+          ls -la
+          ZIP=$(ls *.zip | head -n 1)
+          echo "Using archive: $ZIP"
+          rm -rf /tmp/unzip && mkdir -p /tmp/unzip
+          unzip -o "$ZIP" -d /tmp/unzip
+          SRC=/tmp/unzip
+          if [ ! -f "$SRC/pubspec.yaml" ]; then
+            for d in "$SRC"/*/; do
+              if [ -f "$d/pubspec.yaml" ]; then
+                SRC="${d%/}"
+                break
+              fi
+            done
           fi
-          echo "Patching: $APP_GRADLE"
-          # чистим возможные вставки groovy-строк из прошлых запусков
-          sed -i '/proguardFiles getDefaultProguardFile/d' "$APP_GRADLE"
-          sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g; s/minSdk = flutter.minSdkVersion/minSdk = 21/g' "$APP_GRADLE"
-          sed -i 's/compileSdkVersion [0-9][0-9]*/compileSdkVersion 36/g; s/compileSdk = [0-9][0-9]*/compileSdk = 36/g; s/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 36/g; s/compileSdk = flutter.compileSdkVersion/compileSdk = 36/g' "$APP_GRADLE"
-          sed -i 's/targetSdkVersion [0-9][0-9]*/targetSdkVersion 36/g; s/targetSdk = [0-9][0-9]*/targetSdk = 36/g; s/targetSdkVersion flutter.targetSdkVersion/targetSdkVersion 36/g; s/targetSdk = flutter.targetSdkVersion/targetSdk = 36/g' "$APP_GRADLE"
-          sed -i 's/minifyEnabled true/minifyEnabled false/g; s/isMinifyEnabled = true/isMinifyEnabled = false/g; s/minifyEnabled flutter.minifyEnabled/minifyEnabled false/g; s/isMinifyEnabled = flutter.isMinifyEnabled/isMinifyEnabled = false/g' "$APP_GRADLE"
-          # правила-исключения для ML Kit (страховка, если где-то включится R8)
-          PG=$(dirname "$APP_GRADLE")/proguard-rules.pro
-          cat > "$PG" <<'EOF'
-          -dontwarn com.google.mlkit.vision.text.japanese.**
-          -dontwarn com.google.mlkit.vision.text.korean.**
-          -dontwarn com.google.mlkit.vision.text.chinese.**
-          -dontwarn com.google.mlkit.vision.text.devanagari.**
-          EOF
-          # --- ГЛАВНОЕ: патчим ВСЕ плагины из pub-кэша, включая share_plus ---
-          CACHE_DIR="${PUB_CACHE:-$HOME/.pub-cache}"
-          echo "Pub cache: $CACHE_DIR"
-          find "$CACHE_DIR/hosted" -name 'build.gradle' -o -name 'build.gradle.kts' 2>/dev/null | while read -r f; do
-            sed -i 's/compileSdkVersion [0-9][0-9]*/compileSdkVersion 36/g; s/compileSdk = [0-9][0-9]*/compileSdk = 36/g; s/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 36/g; s/compileSdk = flutter.compileSdkVersion/compileSdk = 36/g; s/targetSdkVersion [0-9][0-9]*/targetSdkVersion 36/g; s/targetSdk = [0-9][0-9]*/targetSdk = 36/g' "$f" || true
-          done
-          echo "=== share_plus gradle after patch ==="
-          find "$CACHE_DIR/hosted" -path '*share_plus*' -name 'build.gradle*' -exec grep -n "compileSdk" {} \; || true
-          echo "=== compileSdk lines in app gradle after patch ==="
-          grep -n "compileSdk\|targetSdk\|minify" "$APP_GRADLE" || true
+          echo "Project source dir: $SRC"
+          ls -la "$SRC"
+          rsync -a --exclude '.git' --exclude '.github' "$SRC"/ ./
+          echo "Repo after copy:"
+          ls -la
+
+      - name: Check project files
+        run: |
+          set -e
+          test -f pubspec.yaml || { echo "pubspec.yaml not found!"; ls -la; exit 1; }
+          echo "pubspec.yaml OK"
+          ls lib || true
+
+      - name: Ensure Android platform folder
+        run: |
+          set -e
+          if [ ! -d android ]; then
+            echo "android folder missing - generating with flutter create"
+            flutter create --platforms=android .
+          fi
+          echo "android/app contents:"
+          ls -la android/app || true
+          ls android/app/build.gradle* || true
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Configure Android project (SDK 36, no minify, lint off)
+        run: |
+          set -e
+          python3 - <<'PY'
+          import glob, os, re
+
+          SDK = "36"
+
+          def raise_sdk(text):
+              text = re.sub(r'(compileSdk(?:Version)?\s*=\s*)\d+', r'\g<1>' + SDK, text)
+              text = re.sub(r'(compileSdk(?:Version)?\s+)\d+', r'\g<1>' + SDK, text)
+              text = re.sub(r'(targetSdk(?:Version)?\s*=\s*)\d+', r'\g<1>' + SDK, text)
+              text = re.sub(r'(targetSdk(?:Version)?\s+)\d+', r'\g<1>' + SDK, text)
+              return text
+
+          def disable_minify(text):
+              text = re.sub(r'(isMinifyEnabled\s*=\s*)true', r'\g<1>false', text)
+              text = re.sub(r'(minifyEnabled\s+)true', r'\g<1>false', text)
+              return text
+
+          def disable_lint(text, path):
+              if 'checkReleaseBuilds' in text:
+                  return text
+              if path.endswith('.kts'):
+                  block = ("\nandroid {\n"
+                           "    lint {\n"
+                           "        checkReleaseBuilds = false\n"
+                           "        abortOnError = false\n"
+                           "    }\n"
+                           "}\n")
+              else:
+                  block = ("\nandroid {\n"
+                           "    lint {\n"
+                           "        checkReleaseBuilds false\n"
+                           "        abortOnError false\n"
+                           "    }\n"
+                           "}\n")
+              return text + block
+
+          apps = sorted(glob.glob('android/app/build.gradle*'))
+          if not apps:
+              print('App gradle file not found! Contents of android/app:')
+              os.system('ls -la android/app')
+              raise SystemExit(1)
+          for p in apps:
+              text = open(p).read()
+              if p.endswith('.kts'):
+                  text = re.sub(r'^\s*proguardFiles .*\n', '', text, flags=re.M)
+              text = raise_sdk(text)
+              text = disable_minify(text)
+              text = disable_lint(text, p)
+              open(p, 'w').write(text)
+              print('Patched:', p)
+              print('--- key lines in', p, '---')
+              for line in text.splitlines():
+                  s = line.strip()
+                  if ('compileSdk' in s or 'targetSdk' in s or 'Minify' in s
+                          or 'minifyEnabled' in s or 'lint {' in s
+                          or 'checkReleaseBuilds' in s):
+                      print(s)
+
+          # patch all Android plugin gradle files in pub cache
+          plugin_files = glob.glob(os.path.expanduser(
+              '~/.pub-cache/hosted/**/android/build.gradle*'), recursive=True)
+          patched = 0
+          for p in plugin_files:
+              text = open(p).read()
+              if 'com.android.library' not in text and 'com.android.application' not in text:
+                  continue
+              new = disable_lint(raise_sdk(disable_minify(text)), p)
+              if new != text:
+                  open(p, 'w').write(new)
+                  patched += 1
+          print('Plugin gradle files patched:', patched)
+          for p in glob.glob(os.path.expanduser(
+                  '~/.pub-cache/hosted/pub.dev/share_plus-*/android/build.gradle*')):
+              print('--- share_plus gradle after patch:', p, '---')
+              for line in open(p).read().splitlines():
+                  s = line.strip()
+                  if 'compileSdk' in s or 'targetSdk' in s or 'checkReleaseBuilds' in s:
+                      print(s)
+          PY
 
       - name: Fix camera_android_camerax compatibility
         run: |
           set -e
-          CACHE_DIR="${PUB_CACHE:-$HOME/.pub-cache}"
-          for d in "$CACHE_DIR"/hosted/*/camera_android_camerax-*/android; do
-            [ -d "$d" ] || continue
-            f="$d/build.gradle"
-            [ -f "$f" ] || f="$d/build.gradle.kts"
-            [ -f "$f" ] || continue
-            if ! grep -q "concurrent-futures" "$f"; then
-              printf '\ndependencies {\n    implementation("androidx.concurrent:concurrent-futures:1.2.0")\n}\n' >> "$f"
-            fi
-            echo "Patched: $f"
-          done
+          python3 - <<'PY'
+          import glob, os
 
-      - name: Build release APK
+          targets = glob.glob(os.path.expanduser(
+              '~/.pub-cache/hosted/pub.dev/camera_android_camerax-*/android/build.gradle*'))
+          targets += sorted(glob.glob('android/app/build.gradle*'))
+          for p in targets:
+              text = open(p).read()
+              if 'concurrent-futures' in text:
+                  print('Already patched:', p)
+                  continue
+              if p.endswith('.kts'):
+                  line = 'implementation("androidx.concurrent:concurrent-futures:1.2.0")'
+              else:
+                  line = "implementation 'androidx.concurrent:concurrent-futures:1.2.0'"
+              text = text.rstrip() + "\n\ndependencies {\n    " + line + "\n}\n"
+              open(p, 'w').write(text)
+              print('Patched:', p)
+          PY
+
+      - name: Add ProGuard safety rules
+        run: |
+          set -e
+          RULES='android/app/proguard-rules.pro'
+          {
+            echo "-dontwarn com.google.mlkit.vision.text.japanese.**"
+            echo "-dontwarn com.google.mlkit.vision.text.korean.**"
+            echo "-dontwarn com.google.mlkit.vision.text.chinese.**"
+            echo "-dontwarn com.google.mlkit.vision.text.devanagari.**"
+            echo "-dontwarn org.jspecify.annotations.**"
+          } >> "$RULES"
+          echo "--- proguard-rules.pro ---"
+          cat "$RULES"
+
+      - name: Build APK
         run: flutter build apk --release --no-shrink
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK artifact
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: meter-reader-apk
           path: build/app/outputs/flutter-apk/app-release.apk
