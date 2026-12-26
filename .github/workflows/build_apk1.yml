@@ -1,95 +1,65 @@
-
 name: Build APK
 
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Забрать файлы репозитория
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Установить Java 17
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - name: Установить Flutter
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          cache: true
 
-      - name: Распаковать код приложения
+      - name: Unzip project archive
         run: |
-          unzip -o meter_app_v1.8_fixed.zip
-          echo "--- Содержимое папки после распаковки ---"
+          set -e
+          zip_file=$(ls *.zip 2>/dev/null | head -1)
+          echo "Unpacking $zip_file"
+          unzip -q -o "$zip_file"
+          if [ ! -f pubspec.yaml ]; then
+            dir=$(find . -maxdepth 1 -type d ! -path . ! -path ./.git | head -1)
+            echo "Moving contents of $dir up"
+            mv "$dir"/* .
+            mv "$dir"/.github . 2>/dev/null || true
+            rmdir "$dir" || true
+          fi
           ls -la
 
-      - name: Достроить Flutter-проект
-        run: flutter create --org ru.snt --project-name meter_reader .
-
-      - name: Поставить minSdk 21
+      - name: Flutter create and pub get
         run: |
-          if [ -f android/app/build.gradle.kts ]; then
-            sed -i "s/minSdk = .*/minSdk = 21/" android/app/build.gradle.kts
-          elif [ -f android/app/build.gradle ]; then
-            sed -i "s/minSdkVersion [0-9]*/minSdkVersion 21/" android/app/build.gradle
-            sed -i "s/minSdkVersion = [0-9]*/minSdkVersion = 21/" android/app/build.gradle
-          fi
+          flutter create --org ru.snt --project-name meter_reader .
+          flutter pub get
 
-      - name: Добавить разрешения камеры и галереи
+      - name: Fix camera_android_camerax (add missing library)
         run: |
-          MANIFEST=android/app/src/main/AndroidManifest.xml
-          grep -q "android.permission.CAMERA" "$MANIFEST" || \
-          sed -i "s|<application|<uses-permission android:name=\"android.permission.CAMERA\"/>\n    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\"/>\n    <application|" "$MANIFEST"
-          cat "$MANIFEST"
+          python3 - <<'PY'
+          import os
+          path = 'android/app/build.gradle.kts'
+          if not os.path.exists(path):
+              path = 'android/app/build.gradle'
+          block = "\ndependencies {\n    implementation(\"androidx.concurrent:concurrent-futures:1.2.0\")\n}\n"
+          with open(path, 'a') as f:
+              f.write(block)
+          print('Patched:', path)
+          PY
 
-      - name: Исправить совместимость camera_android_camerax
-        run: |
-          if [ -f android/build.gradle.kts ]; then
-            cat >> android/build.gradle.kts <<'EOF'
-          subprojects {
-              afterEvaluate {
-                  if (project.name == "camera_android_camerax") {
-                      dependencies {
-                          add("implementation", "androidx.concurrent:concurrent-futures:1.2.0")
-                      }
-                  }
-              }
-          }
-          EOF
-          elif [ -f android/build.gradle ]; then
-            cat >> android/build.gradle <<'EOF'
-          subprojects {
-              afterEvaluate {
-                  if (project.name == "camera_android_camerax") {
-                      dependencies {
-                          implementation "androidx.concurrent:concurrent-futures:1.2.0"
-                      }
-                  }
-              }
-          }
-          EOF
-          else
-            echo "build.gradle не найден - проверьте распаковку архива"
-            exit 1
-          fi
-          echo "--- Конец корневого gradle-файла ---"
-          tail -15 android/build.gradle.kts android/build.gradle 2>/dev/null || true
-
-      - name: Загрузить зависимости
-        run: flutter pub get
-
-      - name: Проверка кода (не блокирует сборку)
-        run: flutter analyze || true
-
-      - name: Собрать APK
+      - name: Build APK
         run: flutter build apk --release
 
-      - name: Сохранить APK в артефакты
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: meter-reader-apk
