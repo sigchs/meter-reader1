@@ -47,29 +47,50 @@ Future<String> preprocess(String path,
   return out.path;
 }
 
+/// Распознавание с устойчивостью к сбоям ML Kit: до 3 попыток.
+/// Каждый раз создаётся новый распознаватель и гарантированно закрывается.
 Future<OcrResult> recognize(String path,
     {List<double>? zone, required bool lcd, required int digits}) async {
   final processed = await preprocess(path, zone: zone, lcd: lcd);
   final inputImage = InputImage.fromFilePath(processed);
-  final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
-  final result = await recognizer.processImage(inputImage);
-  await recognizer.close();
-  double conf = 0;
-  int n = 0;
-  final buf = StringBuffer();
-  for (final block in result.blocks) {
-    for (final line in block.lines) {
-      for (final e in line.elements) {
-        final clean = e.text.replaceAll(RegExp(r'[^0-9]'), '');
-        if (clean.isNotEmpty) {
-          buf.write(clean);
-          conf += e.confidence ?? 1.0;
-          n++;
+
+  Object? lastError;
+  StackTrace? lastTrace;
+  for (var attempt = 1; attempt <= 3; attempt++) {
+    final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
+    try {
+      final result = await recognizer.processImage(inputImage);
+      double conf = 0;
+      int n = 0;
+      final buf = StringBuffer();
+      for (final block in result.blocks) {
+        for (final line in block.lines) {
+          for (final e in line.elements) {
+            final clean = e.text.replaceAll(RegExp(r'[^0-9]'), '');
+            if (clean.isNotEmpty) {
+              buf.write(clean);
+              conf += e.confidence ?? 1.0;
+              n++;
+            }
+          }
         }
       }
+      var s = buf.toString();
+      if (s.length > digits) s = s.substring(s.length - digits);
+      if (s.isNotEmpty) return OcrResult(s, n > 0 ? conf / n : 0);
+      // Пусто — попробуем ещё раз: бывают «мимо»-кадры.
+      lastError = Exception('Цифры не найдены');
+    } catch (e, st) {
+      lastError = e;
+      lastTrace = st;
+    } finally {
+      await recognizer.close();
+    }
+    if (attempt < 3) {
+      await Future.delayed(const Duration(milliseconds: 400));
     }
   }
-  var s = buf.toString();
-  if (s.length > digits) s = s.substring(s.length - digits);
-  return OcrResult(s.isEmpty ? null : s, n > 0 ? conf / n : 0);
+  throw Exception(
+      'Не удалось распознать цифры. Снимите ещё раз, плотнее и без бликов.\n'
+      'Детали: ' + lastError.toString());
 }
