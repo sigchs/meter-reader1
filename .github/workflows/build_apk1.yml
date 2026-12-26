@@ -28,8 +28,6 @@ jobs:
           set -e
           rm -rf /tmp/unpacked && mkdir -p /tmp/unpacked
           unzip -o meter_app_v1.8_fixed.zip -d /tmp/unpacked
-          echo "=== Unpacked contents: ==="
-          ls -la /tmp/unpacked
           shopt -s dotglob
           cp -rf /tmp/unpacked/* ./
           if [ ! -f pubspec.yaml ]; then
@@ -40,25 +38,37 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
 
-      - name: Configure Android project (compileSdk 35, no minify)
+      - name: Configure Android project (SDK 35, no minify)
         run: |
           set -e
           APP_GRADLE=android/app/build.gradle.kts
           [ -f "$APP_GRADLE" ] || APP_GRADLE=android/app/build.gradle
+          if [ ! -f "$APP_GRADLE" ]; then
+            echo "App gradle file not found! Contents of android/app:"
+            ls -la android/app || true
+            exit 1
+          fi
           echo "Patching: $APP_GRADLE"
 
           # 1. Отключаем сжатие кода (R8)
-          sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/g' "$APP_GRADLE" || true
-          sed -i 's/minifyEnabled true/minifyEnabled false/g' "$APP_GRADLE" || true
+          sed -i -E "s/(isMinifyEnabled|minifyEnabled)([[:space:]]*=?[[:space:]]*)true/\1\2false/g" "$APP_GRADLE"
 
-          # 2. Поднимаем compileSdk и targetSdk до 35 (требование новых зависимостей)
-          sed -i 's/compileSdk = .*/compileSdk = 35/' "$APP_GRADLE" || true
-          sed -i 's/compileSdkVersion .*/compileSdkVersion 35/' "$APP_GRADLE" || true
-          sed -i 's/targetSdk = .*/targetSdk = 35/' "$APP_GRADLE" || true
-          sed -i 's/targetSdkVersion .*/targetSdkVersion 35/' "$APP_GRADLE" || true
+          # 2. Поднимаем compileSdk и targetSdk до 35 (и minSdk до 21, если ниже)
+          sed -i -E "s/compileSdk[[:space:]]*=[[:space:]]*[0-9]+/compileSdk = 35/g" "$APP_GRADLE"
+          sed -i -E "s/compileSdk[[:space:]]+([0-9]+|flutter\.[A-Za-z]+)/compileSdk 35/g" "$APP_GRADLE"
+          sed -i -E "s/compileSdkVersion[[:space:]]+([0-9]+|flutter\.[A-Za-z]+)/compileSdkVersion 35/g" "$APP_GRADLE"
+          sed -i -E "s/targetSdk[[:space:]]*=[[:space:]]*[0-9]+/targetSdk = 35/g" "$APP_GRADLE"
+          sed -i -E "s/targetSdk[[:space:]]+([0-9]+|flutter\.[A-Za-z]+)/targetSdk 35/g" "$APP_GRADLE"
+          sed -i -E "s/targetSdkVersion[[:space:]]+([0-9]+|flutter\.[A-Za-z]+)/targetSdkVersion 35/g" "$APP_GRADLE"
+          sed -i -E "s/minSdkVersion[[:space:]]+1[0-9]\b/minSdkVersion 21/g" "$APP_GRADLE"
 
-          echo "=== compileSdk / targetSdk / minify lines after patch: ==="
-          grep -nE 'compileSdk|targetSdk|[mM]inify' "$APP_GRADLE" || true
+          # 3. Поднимаем compileSdk/targetSdk во всех плагинах из pub-кэша,
+          #    которые жёстко прописали старые версии (например, 33)
+          find ~/.pub-cache -type f \( -name "build.gradle" -o -name "build.gradle.kts" \) -print0 \
+            | xargs -0 sed -i -E "s/compileSdkVersion[[:space:]]+[0-9]+/compileSdkVersion 35/g; s/compileSdk[[:space:]]*=[[:space:]]*[0-9]+/compileSdk = 35/g; s/compileSdk[[:space:]]+[0-9]+/compileSdk 35/g; s/targetSdkVersion[[:space:]]+[0-9]+/targetSdkVersion 35/g; s/targetSdk[[:space:]]*=[[:space:]]*[0-9]+/targetSdk = 35/g; s/targetSdk[[:space:]]+[0-9]+/targetSdk 35/g" || true
+
+          echo "=== App file after patch: ==="
+          grep -nE "compileSdk|targetSdk|minSdk|[mM]inify" "$APP_GRADLE" || true
 
       - name: Fix camera_android_camerax compatibility
         run: |
@@ -93,24 +103,7 @@ jobs:
           -dontwarn com.google.mlkit.vision.text.devanagari.**
           -dontwarn androidx.concurrent.futures.**
           EOF
-          APP_GRADLE=android/app/build.gradle.kts
-          [ -f "$APP_GRADLE" ] || APP_GRADLE=android/app/build.gradle
-          python3 - "$APP_GRADLE" <<'PYEOF'
-          import re, sys
-          path = sys.argv[1]
-          s = open(path, encoding='utf-8').read()
-          if 'proguard-rules.pro' in s:
-              print('ProGuard already referenced')
-          else:
-              m = re.search(r'(buildTypes\s*\{[\s\S]*?release\s*\{)', s)
-              frag = "\n            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'"
-              if m and 'proguardFiles' not in m.group(1):
-                  s = s[:m.end()] + frag + s[m.end():]
-                  open(path, 'w', encoding='utf-8').write(s)
-                  print('proguardFiles added to release block')
-              else:
-                  print('release block not found or already has proguardFiles; skipping')
-          PYEOF
+          echo "proguard-rules.pro written (R8 is disabled, file kept as safety net)"
 
       - name: Build APK (no shrink)
         run: flutter build apk --release --no-shrink
