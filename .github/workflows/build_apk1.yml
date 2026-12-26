@@ -14,7 +14,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Установить Flutter
         uses: subosito/flutter-action@v2
@@ -37,6 +37,14 @@ jobs:
           sed -i 's|<application|    <uses-permission android:name="android.permission.CAMERA"/>\n    <uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$M"
           sed -i 's|android:label="meter_app"|android:label="Показания счётчиков"|' "$M"
 
+      - name: Отключить линт (обход бага AGP)
+        run: |
+          if [ -f android/app/build.gradle.kts ]; then
+            printf '\nandroid {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n}\n' >> android/app/build.gradle.kts
+          elif [ -f android/app/build.gradle ]; then
+            printf '\nandroid {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n}\n' >> android/app/build.gradle
+          fi
+
       - name: Сборка APK
         run: |
           flutter pub get
@@ -47,4 +55,3 @@ jobs:
         with:
           name: meter-app-apk
           path: build/app/outputs/flutter-apk/app-release.apk
-          
