@@ -2,11 +2,11 @@ name: Build APK
 
 on:
   push:
-    branches: [ main ]
+    branches: ['**']
   workflow_dispatch:
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -16,7 +16,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -26,71 +26,97 @@ jobs:
       - name: Unzip project archive
         run: |
           set -e
-          rm -rf extracted
-          mkdir -p extracted
-          unzip -o meter_app_v1.8_fixed.zip -d extracted
-          ROOT=$(find extracted -name pubspec.yaml | head -1 | xargs -r dirname)
-          if [ -z "$ROOT" ]; then
-            echo "ERROR: pubspec.yaml not found in archive"
+          rm -rf /tmp/unpacked && mkdir -p /tmp/unpacked
+          unzip -o meter_app_v1.8_fixed.zip -d /tmp/unpacked
+          echo "=== Unpacked contents: ==="
+          ls -la /tmp/unpacked
+          shopt -s dotglob
+          cp -rf /tmp/unpacked/* ./
+          if [ ! -f pubspec.yaml ]; then
+            echo "pubspec.yaml not found in archive!"
             exit 1
           fi
-          echo "Project root: $ROOT"
-          cp -r "$ROOT"/. .
 
-      - name: Flutter create and pub get
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Configure Android project (compileSdk 35, no minify)
         run: |
           set -e
-          flutter create . --org com.example --project-name meter_reader
-          flutter pub get
+          APP_GRADLE=android/app/build.gradle.kts
+          [ -f "$APP_GRADLE" ] || APP_GRADLE=android/app/build.gradle
+          echo "Patching: $APP_GRADLE"
 
-      - name: Configure Android project
-        run: |
-          set -e
-          APP=android/app/build.gradle.kts
-          if [ ! -f "$APP" ]; then APP=android/app/build.gradle; fi
-          echo "Patching $APP"
-          sed -i -E "s/(minSdk\s*=?\s*)([0-9]+)/\1 21/" "$APP" || true
-          sed -i -E "s/minSdkVersion [0-9]+/minSdkVersion 21/" "$APP" || true
-          sed -i "s/isMinifyEnabled = true/isMinifyEnabled = false/" "$APP" || true
-          sed -i "s/minifyEnabled true/minifyEnabled false/" "$APP" || true
-          sed -i "s/shrinkResources = true/shrinkResources = false/" "$APP" || true
-          sed -i "s/shrinkResources true/shrinkResources false/" "$APP" || true
-          grep -n "Minify\|minify\|shrink" "$APP" || true
+          # 1. Отключаем сжатие кода (R8)
+          sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/g' "$APP_GRADLE" || true
+          sed -i 's/minifyEnabled true/minifyEnabled false/g' "$APP_GRADLE" || true
+
+          # 2. Поднимаем compileSdk и targetSdk до 35 (требование новых зависимостей)
+          sed -i 's/compileSdk = .*/compileSdk = 35/' "$APP_GRADLE" || true
+          sed -i 's/compileSdkVersion .*/compileSdkVersion 35/' "$APP_GRADLE" || true
+          sed -i 's/targetSdk = .*/targetSdk = 35/' "$APP_GRADLE" || true
+          sed -i 's/targetSdkVersion .*/targetSdkVersion 35/' "$APP_GRADLE" || true
+
+          echo "=== compileSdk / targetSdk / minify lines after patch: ==="
+          grep -nE 'compileSdk|targetSdk|[mM]inify' "$APP_GRADLE" || true
 
       - name: Fix camera_android_camerax compatibility
         run: |
           set -e
-          APP=android/app/build.gradle.kts
-          if [ ! -f "$APP" ]; then APP=android/app/build.gradle; fi
-          if ! grep -q "androidx.concurrent:concurrent-futures" "$APP"; then
-            echo "" >> "$APP"
-            echo "// Fix: missing androidx.concurrent.futures classes in camera plugins" >> "$APP"
-            echo "dependencies {" >> "$APP"
-            echo "    implementation(\"androidx.concurrent:concurrent-futures:1.2.0\")" >> "$APP"
-            echo "}" >> "$APP"
-          fi
-          echo "Patched: $APP (camera fix)"
-          tail -5 "$APP"
+          APP_GRADLE=android/app/build.gradle.kts
+          [ -f "$APP_GRADLE" ] || APP_GRADLE=android/app/build.gradle
+          python3 - "$APP_GRADLE" <<'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          s = open(path, encoding='utf-8').read()
+          if 'concurrent-futures' in s:
+              print('Already patched')
+          else:
+              dep = '    implementation("androidx.concurrent:concurrent-futures:1.2.0")\n'
+              m = re.search(r'\ndependencies\s*\{', s)
+              if m:
+                  s = s[:m.end()] + '\n' + dep + s[m.end():]
+                  print('Dependency added into existing dependencies block')
+              else:
+                  s = s + '\ndependencies {\n' + dep + '}\n'
+                  print('New dependencies block appended')
+              open(path, 'w', encoding='utf-8').write(s)
+          PYEOF
 
       - name: Add ProGuard safety rules
         run: |
           set -e
-          PG=android/app/proguard-rules.pro
-          touch "$PG"
-          if ! grep -q "com.google.mlkit" "$PG"; then
-            printf "%s\n" "-dontwarn com.google.mlkit.**" >> "$PG"
-            printf "%s\n" "-dontwarn org.jspecify.**" >> "$PG"
-            printf "%s\n" "-dontwarn androidx.concurrent.**" >> "$PG"
-          fi
-          echo "ProGuard rules ready"
-          cat "$PG"
+          cat > android/app/proguard-rules.pro <<'EOF'
+          -dontwarn com.google.mlkit.vision.text.japanese.**
+          -dontwarn com.google.mlkit.vision.text.korean.**
+          -dontwarn com.google.mlkit.vision.text.chinese.**
+          -dontwarn com.google.mlkit.vision.text.devanagari.**
+          -dontwarn androidx.concurrent.futures.**
+          EOF
+          APP_GRADLE=android/app/build.gradle.kts
+          [ -f "$APP_GRADLE" ] || APP_GRADLE=android/app/build.gradle
+          python3 - "$APP_GRADLE" <<'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          s = open(path, encoding='utf-8').read()
+          if 'proguard-rules.pro' in s:
+              print('ProGuard already referenced')
+          else:
+              m = re.search(r'(buildTypes\s*\{[\s\S]*?release\s*\{)', s)
+              frag = "\n            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'"
+              if m and 'proguardFiles' not in m.group(1):
+                  s = s[:m.end()] + frag + s[m.end():]
+                  open(path, 'w', encoding='utf-8').write(s)
+                  print('proguardFiles added to release block')
+              else:
+                  print('release block not found or already has proguardFiles; skipping')
+          PYEOF
 
-      - name: Build APK
-        run: flutter build apk --release
+      - name: Build APK (no shrink)
+        run: flutter build apk --release --no-shrink
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: meter-reader-apk
           path: build/app/outputs/flutter-apk/app-release.apk
-
