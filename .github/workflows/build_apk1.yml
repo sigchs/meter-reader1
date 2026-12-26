@@ -1,0 +1,43 @@
+name: Build APK
+
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Забрать репозиторий
+        uses: actions/checkout@v4
+
+      - name: Распаковать архив проекта
+        run: |
+          unzip -q meter_app_v1.8_fixed.zip -d extracted
+          if [ -f extracted/pubspec.yaml ]; then
+            mkdir project
+            mv extracted/* project/
+          else
+            inner=$(find extracted -name pubspec.yaml | head -1 | xargs dirname)
+            mkdir project
+            mv "$inner"/* project/
+          fi
+
+      - name: Установить Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Подготовить проект
+        working-directory: project
+        run: |
+          flutter create --org ru.snt --project-name meter_reader .
+          flutter pub get
+
+      - name: Собрать APK
+        working-directory: project
+        run: flutter build apk --release
+
+      - name: Сохранить APK как артефакт
+        uses: actions/upload-artifact@v4
+        with:
+          name: meter-reader-apk
+          path: project/build/app/outputs/flutter-apk/app-release.apk
