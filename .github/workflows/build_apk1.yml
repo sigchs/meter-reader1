@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -11,44 +11,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Unzip project archive
-        run: |
-          set -e
-          echo "--- repository root before ---"
-          ls -la
-          ZIP=$(ls *.zip 2>/dev/null | head -n 1)
-          if [ -z "$ZIP" ]; then
-            echo "No zip archive found in repository root!"
-            exit 1
-          fi
-          echo "Found archive: $ZIP"
-          rm -rf /tmp/extracted && mkdir -p /tmp/extracted
-          unzip -q "$ZIP" -d /tmp/extracted
-          echo "--- extracted archive contents ---"
-          find /tmp/extracted -maxdepth 2 | head -n 60
-          COUNT=$(ls -A /tmp/extracted | wc -l)
-          if [ "$COUNT" -eq 1 ] && [ -d "/tmp/extracted/$(ls -A /tmp/extracted)" ]; then
-            INNER="/tmp/extracted/$(ls -A /tmp/extracted)"
-          else
-            INNER="/tmp/extracted"
-          fi
-          echo "Copying from: $INNER"
-          cp -a "$INNER"/. .
-          echo "--- repository root after copy ---"
-          ls -la
-
-      - name: Check project files
-        run: |
-          set -e
-          if [ ! -f pubspec.yaml ]; then
-            echo "pubspec.yaml not found!"
-            find . -maxdepth 3 -name pubspec.yaml || true
-            exit 1
-          fi
-          echo "pubspec.yaml found"
-          echo "--- lib folder ---"
-          ls -la lib || true
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -61,92 +23,144 @@ jobs:
         with:
           channel: stable
 
+      - name: Unzip project archive
+        run: |
+          set -e
+          echo "=== Files in repository root: ==="
+          ls -la
+          ZIP=$(ls meter_app*.zip 2>/dev/null | head -n1)
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: zip archive not found in repository root!"
+            exit 1
+          fi
+          echo "Found archive: $ZIP"
+          rm -rf /tmp/unzipped && mkdir -p /tmp/unzipped
+          unzip -o "$ZIP" -d /tmp/unzipped > /dev/null
+          echo "=== Contents of unzipped archive: ==="
+          find /tmp/unzipped -maxdepth 2 -type d | head -30
+          while [ "$(ls -A /tmp/unzipped | wc -l)" -eq 1 ] && [ -d "/tmp/unzipped/$(ls -A /tmp/unzipped)" ]; do
+            INNER=$(ls -A /tmp/unzipped)
+            echo "Descend into inner folder: $INNER"
+            mv "/tmp/unzipped/$INNER" /tmp/unzipped_tmp
+            rm -rf /tmp/unzipped
+            mv /tmp/unzipped_tmp /tmp/unzipped
+          done
+          cp -a /tmp/unzipped/. .
+          echo "=== Files after copy: ==="
+          ls -la
+
+      - name: Check project files
+        run: |
+          set -e
+          if [ ! -f pubspec.yaml ]; then
+            echo "ERROR: pubspec.yaml not found!"
+            exit 1
+          fi
+          echo "pubspec.yaml found. Project name:"
+          grep "^name:" pubspec.yaml
+
       - name: Ensure Android platform folder
         run: |
           set -e
-          if [ ! -d android ] || [ ! -d android/app ]; then
-            echo "android folder incomplete - generating scaffold with flutter create"
-            flutter create --platforms=android --project-name meter_app .
-          else
-            echo "android/app already exists"
+          if [ ! -d android ]; then
+            echo "No android folder in archive - generating scaffold with flutter create..."
+            flutter create . --platforms=android --org com.example
           fi
-          echo "--- android folder ---"
-          ls -la android
-          echo "--- gradle files found ---"
-          find android -maxdepth 3 -name "build.gradle*"
+          echo "=== android dir: ==="
+          ls android
+          echo "=== gradle files: ==="
+          find android -name "build.gradle*" -o -name "gradle.properties" | head
 
       - name: Flutter pub get
         run: flutter pub get
 
-      - name: Configure Android project (SDK 35, no minify, camera fix)
+      - name: Configure Android project (SDK 36, no minify)
         run: |
           set -e
+          echo "=== Files before patching: ==="
+          ls -la android/app/ || true
+
           APP_GRADLE=android/app/build.gradle.kts
-          if [ ! -f "$APP_GRADLE" ]; then APP_GRADLE=android/app/build.gradle; fi
+          [ -f "$APP_GRADLE" ] || APP_GRADLE=android/app/build.gradle
+          echo "Patching: $APP_GRADLE"
           if [ ! -f "$APP_GRADLE" ]; then
-            echo "App gradle file not found!"
-            find android -name "build.gradle*" || true
+            echo "ERROR: app gradle file not found!"
             exit 1
           fi
-          echo "Patching: $APP_GRADLE"
-          sed -i -e 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' \
-                 -e 's/compileSdk = [0-9]*/compileSdk = 35/g' \
-                 -e 's/compileSdk 33/compileSdk 35/g' \
-                 -e 's/compileSdkVersion 33/compileSdkVersion 35/g' \
-                 -e 's/targetSdk = flutter.targetSdkVersion/targetSdk = 35/g' \
-                 -e 's/targetSdk = [0-9]*/targetSdk = 35/g' \
-                 -e 's/targetSdkVersion 33/targetSdkVersion 35/g' \
-                 -e 's/minifyEnabled = true/minifyEnabled = false/g' \
-                 -e 's/minifyEnabled true/minifyEnabled false/g' \
-                 -e 's/isMinifyEnabled = true/isMinifyEnabled = false/g' \
-                 -e 's/isMinifyEnabled true/isMinifyEnabled false/g' \
-                 "$APP_GRADLE"
-          echo "=== app gradle lines after patch ==="
-          grep -nE "compileSdk|targetSdk|minify|shrink" "$APP_GRADLE" || true
 
-          python3 - "$APP_GRADLE" <<'PYEOF'
-          import sys, re
-          p = sys.argv[1]
-          s = open(p).read()
-          dep = '    implementation("androidx.concurrent:concurrent-futures:1.2.0")\n'
-          if 'concurrent-futures' not in s:
-              m = re.search(r'dependencies\s*\{', s)
-              if m:
-                  s = s[:m.end()] + '\n' + dep + s[m.end():]
-                  open(p, 'w').write(s)
-                  print("Added concurrent-futures dependency to app gradle")
-              else:
-                  s += '\ndependencies {\n' + dep + '}\n'
-                  open(p, 'w').write(s)
-                  print("Appended dependencies block with concurrent-futures")
-          else:
-              print("concurrent-futures already present")
-          PYEOF
-
-          cat > android/app/proguard-rules.pro <<'EOF'
-          -dontwarn com.google.mlkit.vision.text.japanese.**
-          -dontwarn com.google.mlkit.vision.text.korean.**
-          -dontwarn com.google.mlkit.vision.text.chinese.**
-          -dontwarn com.google.mlkit.vision.text.devanagari.**
-          EOF
-          echo "Wrote proguard-rules.pro"
-
-          echo "=== Patching plugin SDK versions in pub cache ==="
-          for f in ~/.pub-cache/hosted/pub.dev/*/android/build.gradle \
-                   ~/.pub-cache/hosted/pub.dev/*/android/build.gradle.kts; do
-            if [ -f "$f" ] && grep -qE "compileSdk(Version)?( = )?33" "$f"; then
-              sed -i -e 's/compileSdk = 33/compileSdk = 35/g' \
-                     -e 's/compileSdk 33/compileSdk 35/g' \
-                     -e 's/compileSdkVersion 33/compileSdkVersion 35/g' "$f"
-              echo "patched: $f"
-            fi
+          sed -i -E 's/compileSdk =?[ ]*([0-9]+)/compileSdk = 36/g; s/compileSdkVersion [0-9]+/compileSdkVersion 36/g; s/compileSdk [0-9]+/compileSdk 36/g' "$APP_GRADLE"
+          sed -i -E 's/targetSdk =?[ ]*([0-9]+)/targetSdk = 36/g; s/targetSdkVersion [0-9]+/targetSdkVersion 36/g; s/targetSdk [0-9]+/targetSdk 36/g' "$APP_GRADLE"
+          sed -i -E 's/minifyEnabled (true|minify true)/minifyEnabled false/g; s/isMinifyEnabled = true/isMinifyEnabled = false/g; s/minifyEnabled true/minifyEnabled false/g' "$APP_GRADLE"
+          sed -i -E 's/shrinkResources true/shrinkResources false/g' "$APP_GRADLE"
+          for ROOT_GRADLE in android/build.gradle android/build.gradle.kts; do
+            [ -f "$ROOT_GRADLE" ] && sed -i -E 's/compileSdk =?[ ]*([0-9]+)/compileSdk = 36/g; s/compileSdkVersion [0-9]+/compileSdkVersion 36/g; s/compileSdk [0-9]+/compileSdk 36/g' "$ROOT_GRADLE" || true
           done
 
-          echo "=== Residual compileSdk 33 anywhere ==="
-          grep -rn "compileSdk.*33" ~/.pub-cache/hosted/pub.dev/*/android/ android/ 2>/dev/null | head -n 20 || echo "none"
+          echo "=== compileSdk / targetSdk / minify lines after patch (app): ==="
+          grep -nE "compileSdk|targetSdk|minify|shrink" "$APP_GRADLE" || echo "(none found)"
+
+          echo "=== Patching plugin gradle files (compileSdk/targetSdk -> 36): ==="
+          find ~/.pub-cache -name "build.gradle*" -path "*android*" 2>/dev/null | while read -r PG; do
+            sed -i -E 's/compileSdk =?[ ]*([0-9]+)/compileSdk = 36/g; s/compileSdkVersion [0-9]+/compileSdkVersion 36/g; s/compileSdk [0-9]+/compileSdk 36/g; s/targetSdk =?[ ]*([0-9]+)/targetSdk = 36/g; s/targetSdkVersion [0-9]+/targetSdkVersion 36/g; s/targetSdk [0-9]+/targetSdk 36/g' "$PG" || true
+          done
+          echo "Plugins patched."
+
+      - name: Fix camera_android_camerax compatibility
+        run: |
+          set -e
+          CAM_DIR=$(find ~/.pub-cache -maxdepth 3 -type d -name "camera_android_camerax-*" | head -n1)
+          if [ -n "$CAM_DIR" ]; then
+            CG="$CAM_DIR/android/build.gradle"
+            echo "Patching: $CG"
+            if ! grep -q "androidx.concurrent:concurrent-futures" "$CG"; then
+              sed -i 's/dependencies {/dependencies {\n    implementation "androidx.concurrent:concurrent-futures:1.2.0"/' "$CG"
+            fi
+            echo "=== dependencies block of camera_android_camerax: ==="
+            sed -n '/dependencies {/,/}/p' "$CG"
+          else
+            echo "camera_android_camerax not found in pub-cache - skipping fix."
+          fi
+
+      - name: Add ProGuard safety rules
+        run: |
+          set -e
+          mkdir -p android/app
+          cat > android/app/proguard-rules.pro <<'EOF'
+          # ML Kit: do not fail on optional recognizers (japanese, korean etc.)
+          -dontwarn com.google.mlkit.**
+          -dontwarn org.jspecify.annotations.**
+          -dontwarn androidx.concurrent.futures.**
+          -keep class com.google.mlkit.** { *; }
+          -keep class androidx.camera.** { *; }
+          EOF
+          APP_GRADLE=android/app/build.gradle.kts
+          [ -f "$APP_GRADLE" ] || APP_GRADLE=android/app/build.gradle
+          if ! grep -q "proguard-rules.pro" "$APP_GRADLE"; then
+            export APP_GRADLE
+            python3 - <<'PYEOF'
+          import re, os
+          path = os.environ["APP_GRADLE"]
+          text = open(path).read()
+          block = 'proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"'
+          if "buildTypes" in text and "proguardFiles" not in text:
+              text = re.sub(r"(getByName\s*\(\s*['\"]release['\"]\s*\)\s*\{)", r"\1\n            " + block + "\n", text, count=1)
+              if "proguardFiles" not in text:
+                  text = re.sub(r"(release\s*\{)", r"\1\n            " + block + "\n", text, count=1)
+          open(path, "w").write(text)
+          print("proguardFiles added to release build")
+          PYEOF
+          else
+            echo "proguard-rules.pro already referenced - skipping."
+          fi
+          echo "=== proguard file: ==="
+          cat android/app/proguard-rules.pro
 
       - name: Build APK
         run: flutter build apk --release --no-shrink
+
+      - name: Show build output
+        run: |
+          ls -la build/app/outputs/flutter-apk/ || true
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
